@@ -1,0 +1,597 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace TimeDisplay;
+
+public partial class Form1 : Form
+{
+    private enum DisplayMode { Normal, Alarm, Countdown, PPT }
+
+    private DisplayMode currentMode = DisplayMode.Normal;
+    private List<AlarmItem> alarms = new List<AlarmItem>();
+    private List<string> pendingAlerts = new List<string>();
+
+    private DateTime? countdownTarget;
+    private int defaultCountdownMinutes = 10;
+
+    private DateTime? pptStartTime;
+    private int pptTotalMinutes = 0;
+    private int pptAlertBefore = 0;
+    private bool pptAlertTriggered = false;
+    private bool pptEndTriggered = false;
+
+    private bool isBlinking = false;
+    private int blinkPhase = 0;
+    private Color normalBg = Color.FromArgb(243, 243, 243);
+    private Color alertBg = Color.FromArgb(255, 230, 230);
+    private Color normalTimeColor = Color.FromArgb(32, 32, 32);
+    private Color alertTimeColor = Color.FromArgb(200, 40, 40);
+    private Color normalSecondColor = Color.FromArgb(96, 96, 96);
+
+    private ContextMenuStrip contextMenu;
+
+    // Win32 API 用于设置窗口置顶（使用扩展样式，更稳定不影响点击）
+    private const int GWL_EXSTYLE = -20;
+    private const uint WS_EX_TOPMOST = 0x00000008;
+    private const uint WS_EX_TRANSPARENT = 0x00000020;
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+    // 拖动逻辑：记录按下瞬间的「窗体位置」和「鼠标屏幕坐标」，移动时直接按差值算新位置
+    // 完全不依赖子控件/父控件的坐标体系，100%稳定
+    private bool dragging = false;
+    private Point dragFormStart;
+    private Point dragMouseStart;
+
+    public class AlarmItem
+    {
+        public DateTime Time { get; set; }
+        public bool Enabled { get; set; }
+        public string Label { get; set; } = "";
+    }
+
+    public Form1()
+    {
+        InitializeComponent();
+
+        // ====== 双击弹出菜单：绑定所有控件 ======
+        lbCurrentTime.MouseDoubleClick += Form1_MouseDoubleClick;
+        lbSecondLine.MouseDoubleClick += Form1_MouseDoubleClick;
+        this.MouseDoubleClick += Form1_MouseDoubleClick;
+
+        // ====== 右键弹出菜单：符合Windows习惯 ======
+        lbCurrentTime.MouseUp += Any_MouseUp_RightClickMenu;
+        lbSecondLine.MouseUp += Any_MouseUp_RightClickMenu;
+        this.MouseUp += Any_MouseUp_RightClickMenu;
+
+        // ====== 鼠标移入立即停止闪烁（PPT模式下不用点击，演讲者收到即可，完全不打断PPT） ======
+        lbCurrentTime.MouseEnter += (s, e) => StopBlinking();
+        lbSecondLine.MouseEnter += (s, e) => StopBlinking();
+        this.MouseEnter += (s, e) => StopBlinking();
+
+        // ====== 拖动：绑定所有控件的 MouseDown + MouseMove + MouseUp ======
+        AttachDragHandlers(lbCurrentTime);
+        AttachDragHandlers(lbSecondLine);
+        AttachDragHandlers(this);
+
+        CreateContextMenu();
+        LoadConfiguration();
+    }
+
+    private void AttachDragHandlers(Control c)
+    {
+        c.MouseDown += Drag_MouseDown;
+        c.MouseMove += Drag_MouseMove;
+        c.MouseUp += Drag_MouseUp;
+    }
+
+    private void Drag_MouseDown(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        Control src = (Control)sender;
+        dragging = true;
+        dragFormStart = this.Location;
+        dragMouseStart = src.PointToScreen(e.Location);
+    }
+
+    private void Drag_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (!dragging || e.Button != MouseButtons.Left) return;
+        Control src = (Control)sender;
+        Point cur = src.PointToScreen(e.Location);
+        this.Location = new Point(
+            dragFormStart.X + (cur.X - dragMouseStart.X),
+            dragFormStart.Y + (cur.Y - dragMouseStart.Y)
+        );
+    }
+
+    private void Drag_MouseUp(object sender, MouseEventArgs e)
+    {
+        dragging = false;
+    }
+
+    private void CreateContextMenu()
+    {
+        contextMenu = new ContextMenuStrip();
+        contextMenu.Font = new Font("Segoe UI", 9F);
+
+        var miAlarm = new ToolStripMenuItem("闹钟管理...");
+        miAlarm.Click += (s, e) => ShowAlarmForm();
+        contextMenu.Items.Add(miAlarm);
+
+        var miCountdown = new ToolStripMenuItem("倒计时...");
+        miCountdown.Click += (s, e) => ShowCountdownForm();
+        contextMenu.Items.Add(miCountdown);
+
+        var miPPT = new ToolStripMenuItem("进入 PPT 模式...");
+        miPPT.Click += (s, e) => ShowPPTForm();
+        contextMenu.Items.Add(miPPT);
+
+        if (currentMode == DisplayMode.PPT)
+        {
+            var miExitPPT = new ToolStripMenuItem("退出 PPT 模式");
+            miExitPPT.Click += (s, e) => ExitPPMMode();
+            contextMenu.Items.Add(miExitPPT);
+        }
+
+        contextMenu.Items.Add(new ToolStripSeparator());
+
+        var miCancelCurrent = new ToolStripMenuItem("取消当前闹钟/倒计时");
+        miCancelCurrent.Click += (s, e) => CancelCurrentAlarmOrCountdown();
+        contextMenu.Items.Add(miCancelCurrent);
+
+        var miClearAll = new ToolStripMenuItem("清除所有闹钟");
+        miClearAll.Click += (s, e) => ClearAllAlarms();
+        contextMenu.Items.Add(miClearAll);
+
+        var miStopAlert = new ToolStripMenuItem("停止闪烁");
+        miStopAlert.Click += (s, e) => StopBlinking();
+        contextMenu.Items.Add(miStopAlert);
+
+        contextMenu.Items.Add(new ToolStripSeparator());
+
+        var miAbout = new ToolStripMenuItem("关于 / 版本说明...");
+        miAbout.Click += (s, e) => ShowAboutBox();
+        contextMenu.Items.Add(miAbout);
+
+        contextMenu.Items.Add(new ToolStripSeparator());
+
+        var miExit = new ToolStripMenuItem("退出程序");
+        miExit.Click += (s, e) => Application.Exit();
+        contextMenu.Items.Add(miExit);
+    }
+
+    private void CancelCurrentAlarmOrCountdown()
+    {
+        StopBlinking();
+        if (countdownTarget.HasValue) { countdownTarget = null; if (currentMode == DisplayMode.Countdown) currentMode = DisplayMode.Normal; }
+        foreach (var a in alarms) a.Enabled = false;
+        pendingAlerts.Clear();
+        SaveConfiguration();
+        UpdateDisplay();
+    }
+
+    private void ClearAllAlarms()
+    {
+        if (alarms.Count == 0) return;
+        using (var f = new Form
+        {
+            Text = "确认清除", StartPosition = FormStartPosition.CenterScreen,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+            ClientSize = new System.Drawing.Size(320, 130), Font = new Font("Segoe UI", 9F), TopMost = true
+        })
+        {
+            var lb = new Label { Text = $"确定要清除全部 {alarms.Count} 个闹钟吗？", Dock = DockStyle.Top, Height = 60, TextAlign = System.Drawing.ContentAlignment.MiddleCenter };
+            var btnYes = new Button { Text = "全部清除", Size = new System.Drawing.Size(100, 32), Location = new System.Drawing.Point(50, 80), DialogResult = DialogResult.Yes };
+            var btnNo = new Button { Text = "取消", Size = new System.Drawing.Size(100, 32), Location = new System.Drawing.Point(170, 80), DialogResult = DialogResult.No };
+            f.Controls.Add(btnYes); f.Controls.Add(btnNo); f.Controls.Add(lb);
+            f.AcceptButton = btnYes; f.CancelButton = btnNo;
+            if (f.ShowDialog() == DialogResult.Yes)
+            {
+                alarms.Clear(); pendingAlerts.Clear(); countdownTarget = null; StopBlinking();
+                if (currentMode == DisplayMode.Alarm || currentMode == DisplayMode.Countdown) currentMode = DisplayMode.Normal;
+                SaveConfiguration(); UpdateDisplay();
+            }
+        }
+    }
+
+    private void ShowAboutBox()
+    {
+        using (var f = new Form
+        {
+            Text = "关于时间助手", StartPosition = FormStartPosition.CenterScreen,
+            FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+            ClientSize = new System.Drawing.Size(340, 190), Font = new Font("Segoe UI", 9F), TopMost = true
+        })
+        {
+            var lbTitle = new Label { Text = "Time Display 桌面时间助手", Location = new System.Drawing.Point(20, 16), AutoSize = true, Font = new Font("Segoe UI Semibold", 12F, FontStyle.Bold) };
+            var lbVer = new Label { Text = "版本号: V_2.05.07", Location = new System.Drawing.Point(20, 52), AutoSize = true };
+            var lbAuthor = new Label { Text = "作者: TONY LAW", Location = new System.Drawing.Point(20, 80), AutoSize = true };
+            var lbInfo = new Label { Text = "PPT演讲提醒 · 多闹钟 · 倒计时", Location = new System.Drawing.Point(20, 108), AutoSize = true, ForeColor = Color.FromArgb(120, 120, 120) };
+            var btnOK = new Button { Text = "确定", Size = new System.Drawing.Size(100, 34), Location = new System.Drawing.Point(120, 142), DialogResult = DialogResult.OK, Font = new Font("Segoe UI", 10F) };
+            f.Controls.Add(lbTitle); f.Controls.Add(lbVer); f.Controls.Add(lbAuthor); f.Controls.Add(lbInfo); f.Controls.Add(btnOK);
+            f.AcceptButton = btnOK; f.CancelButton = btnOK;
+            f.ShowDialog();
+        }
+    }
+
+    private void SetWindowTopmost()
+    {
+        // 使用Win32 API设置窗口置顶扩展样式，比SetWindowPos更稳定
+        int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
+        SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle | (int)WS_EX_TOPMOST);
+    }
+
+    private void Form1_Load(object sender, EventArgs e)
+    {
+        SetWindowTopmost();
+        try { this.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+        // 按实际文字宽度紧凑布局：左右各留 1px（上一版留白再减一半），Label 宽度刚好容纳 HH:mm:ss + 少量余量
+        using (var g = this.CreateGraphics())
+        {
+            var sz = g.MeasureString("00:00:00", lbCurrentTime.Font);
+            int labelW = (int)Math.Ceiling(sz.Width) + 1;
+            int leftPad = 1;
+            int clientW = labelW + leftPad * 2;
+            lbCurrentTime.SuspendLayout();
+            lbSecondLine.SuspendLayout();
+            lbCurrentTime.Location = new Point(leftPad, lbCurrentTime.Top);
+            lbCurrentTime.Size = new Size(labelW, lbCurrentTime.Height);
+            lbSecondLine.Location = new Point(leftPad, lbSecondLine.Top);
+            lbSecondLine.Size = new Size(labelW, lbSecondLine.Height);
+            this.ClientSize = new Size(clientW, this.ClientSize.Height);
+            lbCurrentTime.ResumeLayout();
+            lbSecondLine.ResumeLayout();
+        }
+
+        // 启动位置：屏幕右上角，在Windows窗口关闭按钮「X」的左边 56px 处，不遮挡X
+        Screen s = Screen.FromControl(this);
+        int winXBtnReserve = 56; // Win11标题栏最右侧X按钮 + 空白约需 48~56px
+        int x = s.WorkingArea.Right - this.ClientSize.Width - winXBtnReserve;
+        int y = s.WorkingArea.Top + 4; // 与标题栏齐平，不超出屏幕
+        this.Location = new Point(x, y);
+        timer1.Start();
+        UpdateDisplay();
+    }
+
+    private void Form1_MouseDoubleClick(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        ShowMenuAt(sender, e);
+    }
+
+    private void Any_MouseUp_RightClickMenu(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Right) return;
+        ShowMenuAt(sender, e);
+    }
+
+    private void ShowMenuAt(object sender, MouseEventArgs e)
+    {
+        CreateContextMenu();
+        Control src = sender as Control;
+        Point screenPt = src != null ? src.PointToScreen(e.Location) : PointToScreen(e.Location);
+        contextMenu.Show(screenPt);
+    }
+
+    private void timer1_Tick(object sender, EventArgs e)
+    {
+        UpdateDisplay();
+        CheckAlarms();
+        CheckCountdown();
+        CheckPPTAlert();
+    }
+
+    private void timerBlink_Tick(object sender, EventArgs e)
+    {
+        if (!isBlinking) return;
+        blinkPhase = 1 - blinkPhase;
+        if (blinkPhase == 0)
+        { BackColor = alertBg; lbCurrentTime.ForeColor = alertTimeColor; }
+        else
+        { BackColor = normalBg; lbCurrentTime.ForeColor = normalTimeColor; }
+    }
+
+    private void UpdateDisplay()
+    {
+        lbCurrentTime.Text = DateTime.Now.ToString("HH:mm:ss");
+
+        switch (currentMode)
+        {
+            case DisplayMode.Normal:
+                var nextAlarm = alarms.Where(a => a.Enabled && a.Time > DateTime.Now).OrderBy(a => a.Time).FirstOrDefault();
+                if (nextAlarm != null)
+                {
+                    var diff = nextAlarm.Time - DateTime.Now;
+                    lbSecondLine.Text = $"⏰{nextAlarm.Time:HHmm} {ShortDuration(diff)}";
+                }
+                else if (pendingAlerts.Count > 0)
+                {
+                    lbSecondLine.Text = pendingAlerts.Count + "提醒";
+                }
+                else
+                {
+                    lbSecondLine.Text = " ";
+                }
+                lbSecondLine.ForeColor = normalSecondColor;
+                break;
+
+            case DisplayMode.Alarm:
+                var nxt = alarms.Where(a => a.Enabled && a.Time > DateTime.Now).OrderBy(a => a.Time).FirstOrDefault();
+                if (nxt != null)
+                {
+                    var diff = nxt.Time - DateTime.Now;
+                    lbSecondLine.Text = ShortDuration(diff);
+                }
+                else currentMode = DisplayMode.Normal;
+                break;
+
+            case DisplayMode.Countdown:
+                if (countdownTarget.HasValue)
+                {
+                    var diff = countdownTarget.Value - DateTime.Now;
+                    if (diff.TotalSeconds > 0)
+                        lbSecondLine.Text = "⏳" + ShortDuration(diff);
+                }
+                else currentMode = DisplayMode.Normal;
+                break;
+
+            case DisplayMode.PPT:
+                if (pptStartTime.HasValue)
+                {
+                    var elapsed = DateTime.Now - pptStartTime.Value;
+                    string eStr = ShortDuration(elapsed);
+                    if (pptTotalMinutes > 0)
+                    {
+                        if (elapsed.TotalMinutes < pptTotalMinutes)
+                            lbSecondLine.Text = $"{eStr}/{pptTotalMinutes}";
+                        else
+                            lbSecondLine.Text = $"+{ShortDuration(elapsed - TimeSpan.FromMinutes(pptTotalMinutes))}";
+                    }
+                    else
+                    {
+                        lbSecondLine.Text = eStr;
+                    }
+                }
+                else currentMode = DisplayMode.Normal;
+                break;
+        }
+    }
+
+    private void CheckAlarms()
+    {
+        foreach (var alarm in alarms.Where(a => a.Enabled).ToList())
+        {
+            if (DateTime.Now >= alarm.Time && DateTime.Now < alarm.Time.AddSeconds(2))
+            {
+                alarm.Enabled = false;
+                string msg = $"闹钟 {alarm.Time:HH:mm} {alarm.Label}".Trim();
+                if (currentMode == DisplayMode.PPT)
+                { pendingAlerts.Add(msg); StartBlinking(); }
+                else
+                { StartBlinking(); ShowAlarmPopup(msg); }
+            }
+        }
+    }
+
+    private void CheckCountdown()
+    {
+        if (currentMode == DisplayMode.Countdown && countdownTarget.HasValue)
+        {
+            var diff = countdownTarget.Value - DateTime.Now;
+            if (diff.TotalSeconds <= 0)
+            {
+                countdownTarget = null;
+                string msg = "倒计时结束";
+                if (currentMode == DisplayMode.PPT)
+                { pendingAlerts.Add(msg); StartBlinking(); }
+                else
+                { StartBlinking(); ShowAlarmPopup(msg); currentMode = DisplayMode.Normal; }
+            }
+        }
+    }
+
+    private void CheckPPTAlert()
+    {
+        if (currentMode != DisplayMode.PPT || !pptStartTime.HasValue) return;
+        var elapsed = DateTime.Now - pptStartTime.Value;
+        if (pptTotalMinutes > 0 && pptAlertBefore > 0 && !pptAlertTriggered)
+        {
+            if (elapsed >= TimeSpan.FromMinutes(pptTotalMinutes - pptAlertBefore))
+            { pptAlertTriggered = true; StartBlinking(); }
+        }
+        if (pptTotalMinutes > 0 && !pptEndTriggered)
+        {
+            if (elapsed.TotalMinutes >= pptTotalMinutes)
+            { pptEndTriggered = true; StartBlinking(); }
+        }
+    }
+
+    private void StartBlinking()
+    {
+        isBlinking = true;
+        blinkPhase = 0;
+        timerBlink.Start();
+    }
+
+    private void StopBlinking()
+    {
+        isBlinking = false;
+        timerBlink.Stop();
+        BackColor = normalBg;
+        lbCurrentTime.ForeColor = normalTimeColor;
+    }
+
+    private void ShowAlarmPopup(string message)
+    {
+        using (var f = new Form())
+        {
+            f.Text = "提醒";
+            f.StartPosition = FormStartPosition.CenterScreen;
+            f.FormBorderStyle = FormBorderStyle.FixedDialog;
+            f.MaximizeBox = false;
+            f.MinimizeBox = false;
+            f.TopMost = true;
+            f.ClientSize = new System.Drawing.Size(380, 160);
+            f.Font = new Font("Segoe UI", 9F);
+
+            var lb = new Label
+            {
+                Text = message,
+                AutoSize = false,
+                Dock = DockStyle.Top,
+                Height = 80,
+                TextAlign = System.Drawing.ContentAlignment.MiddleCenter,
+                Font = new Font("Segoe UI Semibold", 12F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(180, 60, 0)
+            };
+            var btnDel = new Button
+            {
+                Text = "删除此闹钟",
+                Size = new System.Drawing.Size(110, 34),
+                Location = new System.Drawing.Point(40, 100),
+                DialogResult = DialogResult.Ignore,
+                Font = new Font("Segoe UI", 9.5F)
+            };
+            var btnOK = new Button
+            {
+                Text = "确定",
+                Size = new System.Drawing.Size(100, 34),
+                Location = new System.Drawing.Point(180, 100),
+                DialogResult = DialogResult.OK,
+                Font = new Font("Segoe UI", 10F)
+            };
+            f.Controls.Add(btnDel);
+            f.Controls.Add(btnOK);
+            f.Controls.Add(lb);
+            f.AcceptButton = btnOK;
+            f.CancelButton = btnOK;
+            var r = f.ShowDialog();
+            if (r == DialogResult.Ignore)
+            {
+                alarms.RemoveAll(a => message.Contains(a.Time.ToString("HH:mm")) && a.Enabled == false);
+                SaveConfiguration();
+            }
+        }
+        StopBlinking();
+    }
+
+    private static string ShortDuration(TimeSpan span)
+    {
+        if (span.TotalHours >= 1)
+            return $"{(int)span.TotalHours}:{span.Minutes:D2}:{span.Seconds:D2}";
+        return $"{(int)span.TotalMinutes}:{span.Seconds:D2}";
+    }
+
+    private void ShowAlarmForm()
+    {
+        using (var form = new AlarmForm(alarms))
+        {
+            if (form.ShowDialog() == DialogResult.OK)
+            {
+                alarms = form.Alarms;
+                if (alarms.Any(a => a.Enabled)) currentMode = DisplayMode.Alarm;
+                SaveConfiguration();
+            }
+        }
+    }
+
+    private void ShowCountdownForm()
+    {
+        using (var form = new CountdownForm(defaultCountdownMinutes))
+        {
+            if (form.ShowDialog() == DialogResult.OK)
+            {
+                countdownTarget = DateTime.Now.AddMinutes(form.Minutes);
+                currentMode = DisplayMode.Countdown;
+            }
+        }
+    }
+
+    private void ShowPPTForm()
+    {
+        using (var form = new PPTForm(pptTotalMinutes, pptAlertBefore))
+        {
+            if (form.ShowDialog() == DialogResult.OK)
+            {
+                pptStartTime = DateTime.Now;
+                pptTotalMinutes = form.TotalMinutes;
+                pptAlertBefore = form.AlertBeforeMinutes;
+                pptAlertTriggered = false;
+                pptEndTriggered = false;
+                StopBlinking();
+                currentMode = DisplayMode.PPT;
+                // PPT模式下再次确保置顶，防止被全屏PPT遮挡
+                SetWindowTopmost();
+                SaveConfiguration();
+            }
+        }
+    }
+
+    private void ExitPPMMode()
+    {
+        currentMode = DisplayMode.Normal;
+        pptStartTime = null;
+        StopBlinking();
+        if (pendingAlerts.Count > 0)
+        {
+            var combined = string.Join(Environment.NewLine + "  • ", pendingAlerts);
+            ShowAlarmPopup($"演讲期间有 {pendingAlerts.Count} 条提醒：{Environment.NewLine}  • {combined}");
+            pendingAlerts.Clear();
+        }
+    }
+
+    private void ShowSettingsForm()
+    {
+        using (var form = new SettingsForm(defaultCountdownMinutes))
+        {
+            if (form.ShowDialog() == DialogResult.OK)
+            {
+                defaultCountdownMinutes = form.DefaultMinutes;
+                SaveConfiguration();
+            }
+        }
+    }
+
+    private void SaveConfiguration()
+    {
+        var config = new
+        {
+            DefaultCountdownMinutes = defaultCountdownMinutes,
+            PPTTotalMinutes = pptTotalMinutes,
+            PPTAlertBefore = pptAlertBefore,
+            Alarms = alarms.Select(a => new { a.Time, a.Enabled, a.Label }).ToList()
+        };
+        string json = System.Text.Json.JsonSerializer.Serialize(config, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText("config.json", json);
+    }
+
+    private void LoadConfiguration()
+    {
+        if (File.Exists("config.json"))
+        {
+            try
+            {
+                string json = File.ReadAllText("config.json");
+                var config = System.Text.Json.JsonSerializer.Deserialize<dynamic>(json);
+                defaultCountdownMinutes = config.DefaultCountdownMinutes;
+                pptTotalMinutes = config.PPTTotalMinutes;
+                pptAlertBefore = config.PPTAlertBefore;
+                foreach (var alarm in config.Alarms)
+                {
+                    alarms.Add(new AlarmItem { Time = alarm.Time, Enabled = alarm.Enabled, Label = alarm.Label });
+                }
+            }
+            catch { }
+        }
+    }
+}

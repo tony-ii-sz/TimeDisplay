@@ -1,0 +1,5 @@
+bin/
+obj/
+publish/
+发布_自包含版/
+*.user
