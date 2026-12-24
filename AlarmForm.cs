@@ -23,6 +23,7 @@ public class AlarmForm : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
+        TopMost = true;   // PPT 全屏时也能弹到最前
         ClientSize = new System.Drawing.Size(420, 400);
 
         // Row 1: inputs
@@ -229,6 +230,7 @@ public class AlarmForm : Form
             f.StartPosition = FormStartPosition.CenterScreen;
             f.FormBorderStyle = FormBorderStyle.FixedDialog;
             f.MaximizeBox = false; f.MinimizeBox = false;
+            f.TopMost = true;   // 父窗口本身上是置顶的，子窗必须同样置顶，否则会被父窗盖住无法操作（Bug 1 修复）
             f.ClientSize = new System.Drawing.Size(280, 180);
 
             var lbl = new Label { Text = "几分钟后响铃：", Location = new System.Drawing.Point(18, 16), AutoSize = true };

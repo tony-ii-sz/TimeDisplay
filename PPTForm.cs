@@ -16,6 +16,7 @@ public class PPTForm : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
+        TopMost = true;   // PPT 全屏时也能弹到最前
         ClientSize = new System.Drawing.Size(350, 240);
 
         var title = new Label

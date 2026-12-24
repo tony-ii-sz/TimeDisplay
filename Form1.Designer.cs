@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿namespace TimeDisplay;
+﻿﻿﻿﻿﻿﻿﻿﻿namespace TimeDisplay;
 
 partial class Form1
 {

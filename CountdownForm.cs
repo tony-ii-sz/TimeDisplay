@@ -15,6 +15,7 @@ public class CountdownForm : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
+        TopMost = true;   // PPT 全屏时也能弹到最前
         ClientSize = new System.Drawing.Size(260, 140);
 
         var lbl = new Label
